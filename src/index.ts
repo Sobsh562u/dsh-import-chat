@@ -1,5 +1,6 @@
 /**
- * dsh-import-chat — 把已有的对话（Markdown / JSON 导出）作为一个结构化上下文块导入当前会话。
+ * dsh-import-chat — 把已有的对话（Markdown / JSON 导出）作为结构化上下文块导入当前会话，
+ * 也能把当前对话写成可再次导入的文件。
  *
  * 设计取舍：不直接往 session store 里写事件（那是内部 API，developer preview 阶段随时会变），
  * 而是把外部对话规范化、压缩、并带上一份"关键标识"清单，作为工具结果交给模型。
@@ -10,8 +11,8 @@
 
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { readFile } from 'node:fs/promises'
-import { isAbsolute, resolve } from 'node:path'
+import { readFile, mkdir, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, resolve } from 'node:path'
 
 /** Cordis plugin name used by Loader diagnostics. */
 export const name = 'import-chat'
@@ -207,6 +208,62 @@ export function apply(ctx: Context): void {
       ].join('\n')
 
       return head + '\n' + lines.join('\n\n')
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'conversation_export',
+    description:
+      'Write the current conversation transcript to a file so it can be re-imported later (into this Harness, another '
+      + 'chat, or an archive). Markdown keeps the text as-is; JSON normalizes it into a {title, exportedAt, messages} '
+      + 'array that conversation_import and other tools can read back.',
+    parameters: {
+      content: { type: 'string', required: true, description: 'The transcript to save, in "我：… / AI：…" form or plain text.' },
+      path: { type: 'string', required: true, description: 'Where to write the file, relative to the workspace or absolute.' },
+      format: { type: 'string', enum: ['markdown', 'json'], description: 'Output format. Defaults to markdown.' },
+      title: { type: 'string', description: 'Title written into the header and into the JSON object.' },
+    },
+    output: TEXT_OUTPUT,
+    timeoutMs: 20_000,
+    execute: async (args) => {
+      const target = String(args.path ?? '').trim()
+      const raw = String(args.content ?? '')
+      if (!target) throw new Error('必须给 path')
+      if (!raw.trim()) throw new Error('没有可导出的内容')
+
+      const out = isAbsolute(target) ? target : resolve(process.cwd(), target)
+      const fmt = args.format === 'json' ? 'json' : 'markdown'
+      const title = (args.title ?? '').trim() || '对话记录'
+      const turns = parseMarkdown(raw)
+      const chars = turns.reduce((n, t) => n + t.text.length, 0)
+
+      let body: string
+      if (fmt === 'json') {
+        body = JSON.stringify({
+          title,
+          exportedAt: new Date().toISOString(),
+          messageCount: turns.length,
+          messages: turns.map((t) => ({ role: t.role, content: t.text })),
+        }, null, 2)
+      } else {
+        body = [
+          `# ${title}`,
+          '',
+          `> 导出时间：${new Date().toISOString()}\u3000消息 ${turns.length} 条\u3000${chars} 字`,
+          '',
+          raw.trim(),
+          '',
+        ].join('\n')
+      }
+
+      await mkdir(dirname(out), { recursive: true })
+      await writeFile(out, body, 'utf8')
+
+      return [
+        `已导出：${out}`,
+        `格式：${fmt}（${Buffer.byteLength(body, 'utf8')} 字节）`,
+        `消息：${turns.length} 条，${chars} 字`,
+      ].join('\n')
     },
   }))
 }
